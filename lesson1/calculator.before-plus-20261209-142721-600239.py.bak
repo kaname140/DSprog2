@@ -1,0 +1,325 @@
+"""授業の電卓を拡張した、基本機能と簡単な科学計算付きの電卓。"""
+
+from dataclasses import dataclass, field
+from decimal import Decimal, DecimalException, localcontext
+
+import flet as ft
+
+
+@dataclass
+class CalculatorState:
+    """計算の状態。画面から分けることで、計算だけを確認できる。"""
+
+    display: str = "0"
+    stored: Decimal | None = None
+    operator: str | None = None
+    start_new_number: bool = True
+    last_operator: str | None = None
+    last_operand: Decimal | None = None
+    expression: str = ""
+    error: bool = False
+
+    def reset(self):
+        self.display = "0"
+        self.stored = None
+        self.operator = None
+        self.start_new_number = True
+        self.last_operator = None
+        self.last_operand = None
+        self.expression = ""
+        self.error = False
+
+    @staticmethod
+    def format_number(value: Decimal) -> str:
+        # 0.1 + 0.2 に余計な桁が出ないよう、計算には Decimal を使用する。
+        if not value.is_finite():
+            raise ArithmeticError("計算できません")
+        if value == 0:
+            return "0"
+        rounded = Decimal(format(value, ".12g"))
+        if Decimal("1e-9") <= abs(rounded) < Decimal("1e12"):
+            text = format(rounded, "f")
+        else:
+            text = format(rounded, ".12g").lower()
+        mantissa, separator, exponent = text.partition("e")
+        if "." in mantissa:
+            mantissa = mantissa.rstrip("0").rstrip(".")
+        return mantissa + (separator + exponent if separator else "")
+
+    @staticmethod
+    def calculate(left: Decimal, operator: str, right: Decimal) -> Decimal:
+        if operator == "+":
+            return left + right
+        if operator == "-":
+            return left - right
+        if operator == "*":
+            return left * right
+        if operator == "/":
+            return left / right
+        raise ValueError("未対応の演算子です")
+
+    @staticmethod
+    def operator_label(operator: str) -> str:
+        return {"*": "×", "/": "÷", "-": "−"}.get(operator, operator)
+
+    def press(self, key: str):
+        """ボタンでもキーボードでも、このメソッドに文字を渡す。"""
+        key = {"×": "*", "÷": "/", "−": "-", "Enter": "=",
+               "Escape": "AC", "Backspace": "⌫"}.get(key, key)
+
+        if key == "AC":
+            self.reset()
+            return
+
+        # エラー後は数字・小数点・ACでやり直せる。
+        if self.error:
+            if (len(key) == 1 and key in "0123456789") or key == ".":
+                self.reset()
+            else:
+                return
+
+        try:
+            with localcontext() as context:
+                context.prec = 28
+                if len(key) == 1 and key in "0123456789":
+                    self.input_digit(key)
+                elif key == ".":
+                    self.input_decimal()
+                elif key in ("+", "-", "*", "/"):
+                    self.select_operator(key)
+                elif key == "=":
+                    self.equals()
+                elif key == "+/-":
+                    self.change_sign()
+                elif key == "%":
+                    self.percent()
+                elif key in ("x²", "√", "1/x"):
+                    self.scientific(key)
+                elif key == "⌫":
+                    self.backspace()
+        except (DecimalException, ArithmeticError, ValueError):
+            self.reset()
+            self.display = "Error"
+            self.expression = "計算できません。AC または数字で再開"
+            self.error = True
+
+    def begin_entry(self):
+        if self.start_new_number:
+            self.display = "0"
+            self.start_new_number = False
+            if self.operator is None:
+                self.stored = None
+                self.last_operator = None
+                self.last_operand = None
+                self.expression = ""
+
+    def input_digit(self, digit: str):
+        self.begin_entry()
+        if self.display in ("0", "-0"):
+            self.display = ("-" if self.display.startswith("-") else "") + digit
+        elif sum(character.isdigit() for character in self.display) < 12:
+            self.display += digit
+
+    def input_decimal(self):
+        self.begin_entry()
+        if "." not in self.display:
+            self.display += "."
+
+    def select_operator(self, operator: str):
+        current = Decimal(self.display)
+        # 演算子を続けて押した場合は、最後に押した演算子を採用する。
+        if self.operator is not None and not self.start_new_number:
+            current = self.calculate(self.stored, self.operator, current)
+            self.display = self.format_number(current)
+        self.stored = current
+        self.operator = operator
+        self.start_new_number = True
+        self.last_operator = None
+        self.last_operand = None
+        self.expression = f"{self.format_number(current)} {self.operator_label(operator)}"
+
+    def equals(self):
+        if self.operator is not None:
+            left = self.stored
+            right = Decimal(self.display)
+            operator = self.operator
+        elif self.last_operator is not None:
+            # 2 + 3 = = なら 5、8 の順になる。
+            left = Decimal(self.display)
+            right = self.last_operand
+            operator = self.last_operator
+        else:
+            return
+        answer = self.calculate(left, operator, right)
+        self.display = self.format_number(answer)
+        self.expression = (f"{self.format_number(left)} {self.operator_label(operator)} "
+                           f"{self.format_number(right)} =")
+        self.stored = answer
+        self.last_operator = operator
+        self.last_operand = right
+        self.operator = None
+        self.start_new_number = True
+
+    def change_sign(self):
+        if self.start_new_number and self.operator is not None:
+            self.begin_entry()
+        self.display = (self.display[1:] if self.display.startswith("-")
+                        else "-" + self.display)
+        self.finish_unary()
+        # +/- を先に押してから負の数を入力することもできる。
+        self.start_new_number = False
+
+    def finish_unary(self):
+        self.last_operator = None
+        self.last_operand = None
+        # 演算子の右側の数に対する操作なら、その数を入力済みにする。
+        self.start_new_number = self.operator is None
+        if self.operator is None:
+            self.stored = None
+            self.expression = ""
+
+    def percent(self):
+        current = Decimal(self.display)
+        # 200 + 10 % = 220、200 × 10 % = 20 という扱い。
+        if self.operator in ("+", "-"):
+            current = self.stored * current / Decimal(100)
+        else:
+            current /= Decimal(100)
+        self.display = self.format_number(current)
+        self.finish_unary()
+
+    def scientific(self, key: str):
+        current = Decimal(self.display)
+        if key == "x²":
+            answer = current * current
+        elif key == "√":
+            answer = current.sqrt()
+        else:
+            answer = Decimal(1) / current
+        self.display = self.format_number(answer)
+        self.finish_unary()
+        if self.operator is None:
+            self.expression = f"{key} ({self.format_number(current)})"
+
+    def backspace(self):
+        # 確定済みの結果や、次の数の入力待ちは削除しない。
+        if self.start_new_number:
+            return
+        self.display = self.display[:-1]
+        if self.display in ("", "-"):
+            self.display = "0"
+
+
+@ft.control
+class CalcButton(ft.Button):
+    expand: int = field(default_factory=lambda: 1)
+    height: int = 58
+    style: ft.ButtonStyle = field(default_factory=lambda: ft.ButtonStyle(
+        shape=ft.RoundedRectangleBorder(radius=28),
+        text_style=ft.TextStyle(size=22),
+        padding=0,
+    ))
+
+
+@ft.control
+class DigitButton(CalcButton):
+    bgcolor: ft.Colors = ft.Colors.WHITE_24
+    color: ft.Colors = ft.Colors.WHITE
+
+
+@ft.control
+class ActionButton(CalcButton):
+    bgcolor: ft.Colors = ft.Colors.ORANGE
+    color: ft.Colors = ft.Colors.WHITE
+
+
+@ft.control
+class ExtraActionButton(CalcButton):
+    bgcolor: ft.Colors = ft.Colors.BLUE_GREY_100
+    color: ft.Colors = ft.Colors.BLACK
+
+
+@ft.control
+class CalcApp(ft.Container):
+    def init(self):
+        self.state = CalculatorState()
+        self.width = 360
+        self.bgcolor = ft.Colors.BLACK
+        self.border_radius = ft.BorderRadius.all(24)
+        self.padding = 20
+        self.expression = ft.Text("", size=14, color=ft.Colors.GREY_400,
+                                  text_align=ft.TextAlign.RIGHT, max_lines=1)
+        self.result = ft.Text("0", size=48, color=ft.Colors.WHITE,
+                              text_align=ft.TextAlign.RIGHT, max_lines=1)
+        self.content = ft.Column(spacing=10, controls=[
+            ft.Row(controls=[ft.Text("CALCULATOR", size=12, color=ft.Colors.GREY_500)]),
+            ft.Row(controls=[self.expression], alignment=ft.MainAxisAlignment.END),
+            ft.Row(controls=[self.result], alignment=ft.MainAxisAlignment.END),
+            ft.Row(controls=[
+                ExtraActionButton(content="x²", on_click=self.button_clicked),
+                ExtraActionButton(content="√", on_click=self.button_clicked),
+                ExtraActionButton(content="1/x", on_click=self.button_clicked),
+                ExtraActionButton(content="⌫", on_click=self.button_clicked),
+            ]),
+            ft.Row(controls=[
+                ExtraActionButton(content="AC", on_click=self.button_clicked),
+                ExtraActionButton(content="+/-", on_click=self.button_clicked),
+                ExtraActionButton(content="%", on_click=self.button_clicked),
+                ActionButton(content="÷", on_click=self.button_clicked),
+            ]),
+            ft.Row(controls=[
+                DigitButton(content="7", on_click=self.button_clicked),
+                DigitButton(content="8", on_click=self.button_clicked),
+                DigitButton(content="9", on_click=self.button_clicked),
+                ActionButton(content="×", on_click=self.button_clicked),
+            ]),
+            ft.Row(controls=[
+                DigitButton(content="4", on_click=self.button_clicked),
+                DigitButton(content="5", on_click=self.button_clicked),
+                DigitButton(content="6", on_click=self.button_clicked),
+                ActionButton(content="−", on_click=self.button_clicked),
+            ]),
+            ft.Row(controls=[
+                DigitButton(content="1", on_click=self.button_clicked),
+                DigitButton(content="2", on_click=self.button_clicked),
+                DigitButton(content="3", on_click=self.button_clicked),
+                ActionButton(content="+", on_click=self.button_clicked),
+            ]),
+            ft.Row(controls=[
+                DigitButton(content="0", expand=2, on_click=self.button_clicked),
+                DigitButton(content=".", on_click=self.button_clicked),
+                ActionButton(content="=", on_click=self.button_clicked),
+            ]),
+        ])
+
+    def button_clicked(self, e):
+        self.handle_key(e.control.content)
+
+    def keyboard_clicked(self, e):
+        if e.ctrl or e.meta or e.alt:
+            return
+        self.handle_key(e.key)
+
+    def handle_key(self, key):
+        self.state.press(key)
+        self.result.value = self.state.display
+        self.expression.value = self.state.expression
+        # 大きい数やエラー表示も収まるよう、文字のサイズを調整する。
+        self.result.size = 48 if len(self.state.display) <= 9 else 32
+        self.update()
+
+
+def main(page: ft.Page):
+    page.title = "Apple風電卓"
+    page.bgcolor = ft.Colors.GREY_900
+    page.theme_mode = ft.ThemeMode.DARK
+    page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
+    page.padding = 16
+    page.scroll = ft.ScrollMode.AUTO
+    calc = CalcApp()
+    page.on_keyboard_event = calc.keyboard_clicked
+    page.add(calc)
+
+
+if __name__ == "__main__":
+    ft.run(main)
